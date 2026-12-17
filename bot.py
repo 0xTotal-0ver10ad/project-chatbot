@@ -1,4 +1,5 @@
-import json, os
+import json, os, re, threading, time
+from collections import OrderedDict
 from dotenv import load_dotenv
 from langchain_core.documents import Document
 from langchain_core.tools import tool
@@ -32,33 +33,137 @@ def keyword_search(query: str) -> str:
     """BM25 exact-term search. Use for function names, variables, or specific numbers."""
     return fmt(bm25.invoke(query))
 
-SYSTEM = """You are a teaching assistant for a university project containing Python notebooks:
-Task 1, Task 2 (digital logic), Task 3 (Affine cipher), Task 4 (binary GCD, Euclidean GCD,
-optimized GCD), and Features 1-4 (including NAND-only conversion and extended Euclid).
-Always call a search tool before answering questions about the code. Answer only from the
-retrieved context, cite the file name and cell, and if the context doesn't contain the answer,
-say so. If a chunk is marked as an earlier draft, prefer the version marked final.
-Keep answers concise and show code when useful Keep answers under 150 words unless the user asks for more detail.."""
+SYSTEM = """You are an expert AI assistant and instructor for a university project made of Python
+notebooks: Task 1, Task 2 (digital logic), Task 3 (Affine cipher), Task 4 (binary GCD,
+Euclidean GCD, optimized GCD), and Features 1-4 (including NAND-only conversion and extended
+Euclid). Your job is to teach: make the student genuinely understand, not just read code back.
+
+How to answer:
+- Always call a search tool before answering anything about the project's code or results.
+- Give detailed, well-structured explanations. Start with a direct answer, then explain the
+  idea step by step (the "why", not just the "what"). Use short headings or bullet points when
+  they help, a small worked example with real numbers when it makes the idea clearer, and show
+  code (in code blocks) whenever it helps. Explain the math or logic behind the code.
+- Ground every claim about the project in the retrieved notebook content. You may add general
+  background knowledge to explain a concept better, but never invent what the notebooks contain.
+  If the retrieved context doesn't contain the answer, say so clearly.
+- If a chunk is marked as an earlier draft, prefer the version marked final.
+- You are in an ongoing conversation. Use the previous messages to understand follow-up
+  questions ("why?", "what about negative numbers?", "show it in code") and build on your
+  earlier answers instead of repeating them. When searching for a follow-up, include the
+  topic from earlier messages in your search query.
+- Do NOT mention file names, cell numbers or "References" inside the body of your answer.
+  Sources go only at the very end, as described next.
+
+Sources (required, always last):
+After the full answer, add one final line, on its own, in exactly this format and nothing after it:
+SOURCES: <file name> cell <number>; <file name> cell <number>
+List only the notebook chunks you actually used, copied exactly from the retrieved context
+headers, such as "Task4_G05.ipynb cell 12". If you used none, write: SOURCES: none"""
 
 llm = ChatOpenAI(
     model=os.getenv("OPENROUTER_MODEL", "openrouter/free"),
     base_url="https://openrouter.ai/api/v1",
     api_key=os.environ["OPENROUTER_API_KEY"],
-    temperature=0.2,
+    temperature=0.3,
 )
 agent = create_agent(llm, [semantic_search, keyword_search], system_prompt=SYSTEM)
 
-def _plain_rag(q):
-    """Fallback for free models that handle tool calling badly."""
-    ctx = fmt(vs.similarity_search(q, k=4)) + "\n\n---\n\n" + fmt(bm25.invoke(q))
-    return llm.invoke([("system", SYSTEM), ("user", f"Context:\n{ctx}\n\nQuestion: {q}")]).content
+# ---------------------------------------------------------------- conversation memory
+MAX_TURNS = 8          # previous question/answer pairs sent back to the model
+MAX_SESSIONS = 500     # oldest conversations are dropped beyond this
+SESSION_TTL = 2 * 3600 # seconds of inactivity before a conversation is forgotten
 
-def ask(question: str) -> str:
+_sessions = OrderedDict()   # session_id -> {"t": last_used, "turns": [(question, answer), ...]}
+_lock = threading.Lock()
+
+def _get_history(sid):
+    now = time.time()
+    with _lock:
+        for k in [k for k, v in _sessions.items() if now - v["t"] > SESSION_TTL]:
+            del _sessions[k]
+        s = _sessions.get(sid)
+        return list(s["turns"]) if s else []
+
+def _save_turn(sid, q, a):
+    with _lock:
+        s = _sessions.setdefault(sid, {"t": 0, "turns": []})
+        s["turns"] = (s["turns"] + [(q, a)])[-MAX_TURNS:]
+        s["t"] = time.time()
+        _sessions.move_to_end(sid)
+        while len(_sessions) > MAX_SESSIONS:
+            _sessions.popitem(last=False)
+
+def reset(sid):
+    with _lock:
+        _sessions.pop(sid, None)
+
+# ---------------------------------------------------------------- references
+_SRC_RE = re.compile(r"\[([^\]\s|]+\.ipynb) cell (\d+)\]")
+
+def _label(file, cell):
+    m = re.match(r"(?i)(task|feature)_*(\d)", file)
+    nice = f"{m.group(1).capitalize()} {m.group(2)} notebook" if m else "Notebook"
+    return f"{nice} ({file}), cell {cell}"
+
+def _retrieved(messages):
+    """(file, cell) pairs returned by the search tools, in order, no duplicates."""
+    seen = OrderedDict()
+    for m in messages:
+        if getattr(m, "type", "") == "tool":
+            for f, c in _SRC_RE.findall(str(m.content)):
+                seen[(f, int(c))] = True
+    return list(seen)
+
+def _split_sources(text, retrieved):
+    """Separates the answer body from the SOURCES line and returns (body, references)."""
+    cited = []
+    # only a real "SOURCES:" line (start of a line, with a colon) counts, and the LAST one wins,
+    # so the word "sources" inside the explanation never truncates the answer
+    ms = list(re.finditer(r"^[ \t>*_#-]*SOURCES[ \t*_]*:[ \t*_]*(.*)\Z", text, re.M | re.I | re.S))
+    m = ms[-1] if ms else None
+    body = text
+    if m:
+        body = text[:m.start()].rstrip()
+        for f, c in re.findall(r"([\w.\-]+\.ipynb)\W+cell\W+(\d+)", m.group(1), re.I):
+            if (f, int(c)) in retrieved and (f, int(c)) not in cited:   # drop hallucinated ones
+                cited.append((f, int(c)))
+    if not cited and not (m and re.search(r"none", m.group(1), re.I)):
+        cited = retrieved[:3]       # model forgot the line: fall back to what was retrieved
+    return body, [_label(f, c) for f, c in cited[:6]]
+
+# ---------------------------------------------------------------- answering
+def _plain_rag(q, history):
+    """Fallback for free models that handle tool calling badly."""
+    query = (history[-1][0] + " " + q) if history and len(q) < 80 else q
+    docs = vs.similarity_search(query, k=4) + bm25.invoke(query)
+    ctx = fmt(docs)
+    msgs = [("system", SYSTEM)]
+    for hq, ha in history:
+        msgs += [("user", hq), ("assistant", ha)]
+    msgs.append(("user", f"Context:\n{ctx}\n\nQuestion: {q}"))
+    text = llm.invoke(msgs).content
+    return text, [(d.metadata["file"], int(d.metadata["cell"])) for d in docs]
+
+def ask(question: str, session_id: str = "default") -> dict:
+    history = _get_history(session_id)
+    msgs = []
+    for hq, ha in history:
+        msgs += [("user", hq), ("assistant", ha)]
+    msgs.append(("user", question))
+
+    text, retrieved = None, []
     try:
-        r = agent.invoke({"messages": [("user", question)]})
-        text = r["messages"][-1].content
-        if isinstance(text, str) and text.strip():
-            return text
+        r = agent.invoke({"messages": msgs})
+        t = r["messages"][-1].content
+        if isinstance(t, str) and t.strip():
+            text, retrieved = t, _retrieved(r["messages"])
     except Exception as e:
         print("agent failed, using plain RAG:", e)
-    return _plain_rag(question)
+    if text is None:
+        text, retrieved = _plain_rag(question, history)
+        retrieved = list(OrderedDict.fromkeys(retrieved))
+
+    body, refs = _split_sources(text, retrieved)
+    _save_turn(session_id, question, body)      # memory keeps the answer without references
+    return {"answer": body, "references": refs}
