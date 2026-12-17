@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+slowapi
+python-dotenv
+langchain>=1.0
+langchain-openai
+langchain-chroma
+langchain-huggingface
+langchain-community
+rank_bm25
+sentence-transformers
+chromadb

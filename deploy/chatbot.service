@@ -1,0 +1,14 @@
+[Unit]
+Description=Project chatbot
+After=network.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/chatbot
+EnvironmentFile=/home/ubuntu/chatbot/.env
+ExecStart=/home/ubuntu/chatbot/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
