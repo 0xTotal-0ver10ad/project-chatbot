@@ -6,7 +6,6 @@ sentence-transformers MiniLM, and BM25 keyword search) + FastAPI + Nginx on AWS 
 ## A. Get an OpenRouter key
 1. Create a free account at openrouter.ai, then Keys -> Create key.
 2. `cp .env.example .env` and paste the key into `OPENROUTER_API_KEY`.
-   Optionally set `APP_PASSWORD` so only people you give it to can use the bot.
 
 ## B. Build the indexes (on your laptop)
 ```
@@ -47,6 +46,11 @@ ssh -i key.pem ubuntu@<EC2-IP> "sudo systemctl restart chatbot"
 (The restart is required: BM25 is loaded into memory at startup.)
 
 ## Notes
+- Chat memory: each browser conversation has a session id; the server keeps the last 8
+  question/answer pairs per session (in memory, forgotten after 2 h idle or on "New chat").
+  Restarting the service clears all conversations.
+- Answers are detailed, instructor-style explanations. Sources appear only in a separate
+  "References" block at the end (built from the notebook chunks actually retrieved).
 - Free OpenRouter models have rate limits. If tool calling fails, `bot.py` falls back
   automatically to plain RAG (both searches run in code, results pasted into the prompt).
 - The app limits each IP to 10 requests/minute.
