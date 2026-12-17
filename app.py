@@ -5,7 +5,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from bot import ask
+from bot import ask, reset
 
 load_dotenv()
 STATIC = Path(__file__).parent / "static"
@@ -20,15 +20,25 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 class Q(BaseModel):
     question: str
+    session_id: str = "default"   # one id per browser conversation -> chat memory
+
+class R(BaseModel):
+    session_id: str
 
 @app.post("/chat")
 @limiter.limit("10/minute")
 def chat(request: Request, q: Q):
     try:
-        return {"answer": ask(q.question[:1000])}
+        return ask(q.question[:1000], q.session_id[:64])   # {"answer": ..., "references": [...]}
     except Exception as e:
         print("error:", e)
-        return {"answer": "Sorry, the AI model is busy or rate-limited right now. Please try again in a minute."}
+        return {"answer": "Sorry, the AI model is busy or rate-limited right now. Please try again in a minute.",
+                "references": []}
+
+@app.post("/reset")
+def reset_chat(r: R):
+    reset(r.session_id[:64])
+    return {"status": "ok"}
 
 @app.get("/health")
 def health():
