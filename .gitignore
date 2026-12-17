@@ -1,0 +1,9 @@
+.env
+*.pem
+venv/
+__pycache__/
+*.pyc
+chroma_db/
+docs.json
+*.tgz
+*.zip
