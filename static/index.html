@@ -60,6 +60,9 @@ main{flex:1;overflow-y:auto;scroll-behavior:smooth}
 .copy:hover{background:rgba(255,255,255,.22)}
 .bubble table{border-collapse:collapse;margin:.6rem 0;font-size:.88rem}
 .bubble th,.bubble td{border:1px solid var(--border);padding:.35rem .7rem}
+.refs{margin-top:.9rem;padding-top:.6rem;border-top:1px dashed var(--border);font-size:.8rem;color:var(--muted)}
+.refs b{display:block;margin-bottom:.25rem;color:var(--text);font-size:.78rem;letter-spacing:.02em;text-transform:uppercase}
+.refs ul{margin:0;padding-left:1.1rem}.refs li{margin:.15rem 0}
 .typing{display:inline-flex;gap:5px;padding:.3rem 0}
 .typing i{width:7px;height:7px;border-radius:50%;background:var(--muted);animation:b 1.2s infinite}
 .typing i:nth-child(2){animation-delay:.18s}.typing i:nth-child(3){animation-delay:.36s}
@@ -117,6 +120,8 @@ const SUGGESTIONS=[
 const $=id=>document.getElementById(id);
 const log=$('log'), q=$('q'), send=$('send'), main=$('main'), welcome=$('welcome');
 let busy=false;
+const newId=()=>(window.crypto&&crypto.randomUUID)?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+let sessionId=newId();
 
 SUGGESTIONS.forEach(s=>{const b=document.createElement('button');b.className='chip';b.textContent=s;b.onclick=()=>{q.value=s;go()};$('chips').appendChild(b)});
 
@@ -130,6 +135,14 @@ function render(el,text){
     });
   } else { el.style.whiteSpace='pre-wrap'; el.textContent=text; }
 }
+function addRefs(el,refs){
+  if(!refs||!refs.length) return;
+  const d=document.createElement('div');d.className='refs';
+  const t=document.createElement('b');t.textContent='References';d.appendChild(t);
+  const ul=document.createElement('ul');
+  refs.forEach(r=>{const li=document.createElement('li');li.textContent=r;ul.appendChild(li)});
+  d.appendChild(ul);el.appendChild(d);
+}
 function addMsg(role){
   const m=document.createElement('div');m.className='msg '+role;
   const a=document.createElement('div');a.className='avatar';a.innerHTML=role==='bot'?'&#8721;':'You';
@@ -141,7 +154,7 @@ function autosize(){q.style.height='auto';q.style.height=Math.min(q.scrollHeight
 q.addEventListener('input',autosize);
 q.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();go()}});
 send.onclick=go;
-$('newchat').onclick=()=>{log.innerHTML='';welcome.style.display='';q.focus()};
+$('newchat').onclick=()=>{fetch('/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({session_id:sessionId})}).catch(()=>{});sessionId=newId();log.innerHTML='';welcome.style.display='';q.focus()};
 
 async function go(){
   const t=q.value.trim(); if(!t||busy) return;
@@ -150,10 +163,10 @@ async function go(){
   addMsg('user').textContent=t;
   const bub=addMsg('bot'); bub.innerHTML='<span class="typing"><i></i><i></i><i></i></span>'; scroll();
   try{
-    const r=await fetch('/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:t})});
+    const r=await fetch('/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:t,session_id:sessionId})});
     if(r.status===429) render(bub,'You are sending messages too fast. Please wait a minute and try again.');
     else if(!r.ok) render(bub,'Something went wrong on the server. Please try again.');
-    else render(bub,(await r.json()).answer);
+    else{const j=await r.json();render(bub,j.answer);addRefs(bub,j.references)}
   }catch(e){ render(bub,'Network error. Check your connection and try again.'); }
   busy=false; send.disabled=false; scroll(); q.focus();
 }
